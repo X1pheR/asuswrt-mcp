@@ -1895,6 +1895,114 @@ async def test_port_forwarding_add_writes_nvram_when_preferred() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_port_forwarding_rejects_distinct_internal_range_before_write(dry_run) -> None:
+    service = make_service(prefer_ssh=True)
+    MockSshClient.writes = []
+    with pytest.raises(Exception) as exc:
+        await service.port_forwarding(
+            action="add", name="Range", ip="192.0.2.10",
+            port="50000:50010", port_external="40000:40010",
+            protocol="UDP", confirm=True, dry_run=dry_run,
+        )
+    assert exc.value.code == "invalid_internal_port_mapping"
+    assert not MockSshClient.writes
+
+
+@pytest.mark.asyncio
+async def test_port_forwarding_same_range_writes_blank_internal_port() -> None:
+    service = make_service(prefer_ssh=True)
+    MockSshClient.writes = []
+    result = await service.port_forwarding(
+        action="add", name="Range", ip="192.0.2.10",
+        port="40000:40010", port_external="40000:40010",
+        protocol="UDP", confirm=True,
+    )
+    assert result["ok"] and result["changed"]
+    assert "<Range>40000:40010>192.0.2.10>>UDP>>" in next(write["vts_rulelist"] for write in MockSshClient.writes if "vts_rulelist" in write)
+
+
+@pytest.mark.asyncio
+async def test_port_forwarding_validates_runtime_before_persistence(monkeypatch) -> None:
+    service = make_service(prefer_ssh=True)
+    events = []
+    original_set = MockSshClient.set_nvram
+    original_run = MockSshClient.run_command
+
+    def write(self, values, **kwargs):
+        events.append(("write", kwargs.get("commit"), kwargs.get("service")))
+        return original_set(self, values, **kwargs)
+
+    def run(self, command):
+        if "iptables-restore --test" in command:
+            events.append(("validate",))
+        return original_run(self, command)
+
+    monkeypatch.setattr(MockSshClient, "set_nvram", write)
+    monkeypatch.setattr(MockSshClient, "run_command", run)
+    await service.port_forwarding(
+        action="add", name="Web", ip="192.0.2.10", port="443",
+        port_external="8443", protocol="TCP", confirm=True,
+    )
+    assert events == [
+        ("validate",), ("write", False, "restart_firewall"),
+        ("validate",), ("write", True, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_port_forwarding_failed_validation_restores_prior_runtime(monkeypatch) -> None:
+    from asuswrt_mcp.errors import RouterOperationError
+    service = make_service(prefer_ssh=True)
+    initial = MockSshClient.values["vts_rulelist"]
+    events = []
+    original_set = MockSshClient.set_nvram
+    original_run = MockSshClient.run_command
+
+    def write(self, values, **kwargs):
+        events.append((dict(values), kwargs.get("commit")))
+        return original_set(self, values, **kwargs)
+
+    def run(self, command):
+        if "iptables-restore --test" in command and self.values["vts_rulelist"] != initial:
+            raise RouterOperationError(code="ssh_command_failed", message="NAT rejected")
+        return original_run(self, command)
+
+    monkeypatch.setattr(MockSshClient, "set_nvram", write)
+    monkeypatch.setattr(MockSshClient, "run_command", run)
+    with pytest.raises(RouterOperationError) as exc:
+        await service.port_forwarding(
+            action="add", name="Web", ip="192.0.2.10", port="443",
+            port_external="8443", protocol="TCP", confirm=True,
+        )
+    assert exc.value.code == "nat_validation_failed"
+    assert len(events) == 2
+    assert all(commit is False for _, commit in events)
+    assert MockSshClient.values["vts_rulelist"] == initial
+
+
+@pytest.mark.asyncio
+async def test_port_forwarding_invalid_baseline_refuses_mutation(monkeypatch) -> None:
+    from asuswrt_mcp.errors import RouterOperationError
+    service = make_service(prefer_ssh=True)
+    original_run = MockSshClient.run_command
+
+    def run(self, command):
+        if "iptables-restore --test" in command:
+            raise RouterOperationError(code="ssh_command_failed", message="NAT rejected")
+        return original_run(self, command)
+
+    monkeypatch.setattr(MockSshClient, "run_command", run)
+    with pytest.raises(RouterOperationError) as exc:
+        await service.port_forwarding(
+            action="add", name="Web", ip="192.0.2.10", port="443",
+            port_external="8443", protocol="TCP", confirm=True,
+        )
+    assert exc.value.code == "nat_baseline_invalid"
+    assert not MockSshClient.writes
+
+
+@pytest.mark.asyncio
 async def test_dhcp_server_writes_nvram() -> None:
     service = make_service(prefer_ssh=True)
     MockSshClient.writes = []
