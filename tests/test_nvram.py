@@ -155,3 +155,35 @@ def test_new_dhcp_label_still_uses_strict_write_validation() -> None:
         assert exc.code == "invalid_label"
     else:
         raise AssertionError("new DHCP labels outside the write allowlist must be rejected")
+
+
+def test_same_port_range_serializes_with_empty_internal_port() -> None:
+    raw, changed, rules = upsert_port_forwarding_rule(
+        "", name="Range", ip="192.0.2.10", port="40000:40010",
+        protocol="UDP", port_external="40000:40010",
+    )
+    assert changed
+    assert raw == "<Range>40000:40010>192.0.2.10>>UDP>>"
+    assert parse_port_forwarding(raw) == rules
+
+
+def test_existing_same_port_range_survives_unrelated_update() -> None:
+    raw = "<Range>40000:40010>192.0.2.10>>UDP>>"
+    updated, changed, _ = upsert_port_forwarding_rule(
+        raw, name="Web", ip="192.0.2.20", port="443",
+        protocol="TCP", port_external="8443",
+    )
+    assert changed
+    assert updated.startswith(raw)
+
+
+def test_distinct_internal_port_range_is_rejected() -> None:
+    try:
+        upsert_port_forwarding_rule(
+            "", name="Range", ip="192.0.2.10", port="50000:50010",
+            protocol="UDP", port_external="40000:40010",
+        )
+    except RouterOperationError as exc:
+        assert exc.code == "invalid_internal_port_mapping"
+    else:
+        raise AssertionError("Unsupported internal port range was accepted")

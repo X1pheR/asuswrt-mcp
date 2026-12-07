@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from .errors import RouterOperationError
 
 from .validators import (
     normalize_mac,
@@ -114,11 +115,28 @@ def parse_port_forwarding(value: str) -> list[PortForwardRule]:
     return records
 
 
+def serialize_internal_port(port: str, port_external: str) -> str:
+    """Encode an unchanged port set without an invalid DNAT target range.
+
+    Stock AsusWRT accepts a blank internal port for same-port forwarding.
+    A nonempty internal port is restricted to a single destination port.
+    """
+    if ":" in port or "," in port:
+        if port == port_external:
+            return ""
+        raise RouterOperationError(
+            code="invalid_internal_port_mapping",
+            message="Internal port ranges and lists must match the external ports.",
+        )
+    return port
+
+
 def format_port_forwarding(records: list[PortForwardRule]) -> str:
     return "".join(
         (
             f"<{item.name}>{item.port_external}>{item.ip}>"
-            f"{item.port}>{item.protocol}>{item.ip_external}>"
+            f"{serialize_internal_port(item.port, item.port_external)}>"
+            f"{item.protocol}>{item.ip_external}>"
         )
         for item in records
     )

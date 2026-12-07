@@ -6,6 +6,14 @@ All notable downstream changes are recorded here.
 
 No unreleased downstream changes.
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+- Encode same-port forwarding ranges without an invalid internal DNAT range, including when editing unrelated rules.
+- Reject unsupported distinct internal port sets before dispatch, including dry-run.
+- Check generated and active NAT before staging port-forwarding changes and before persistence; restore the prior runtime on a rejected candidate, or report unverified recovery without attempting persistence.
+- Require the observed stock-firmware NAT validation capabilities for port-forward mutations; other firmware must be validated before use.
+
 ## [0.3.0] - 2026-09-12
 
 ### Added

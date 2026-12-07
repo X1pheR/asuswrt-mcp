@@ -35,6 +35,7 @@ from .nvram import (
     parse_port_forwarding,
     remove_dhcp_reservation,
     remove_port_forwarding_rule,
+    serialize_internal_port,
     upsert_dhcp_reservation,
     upsert_port_forwarding_rule,
 )
@@ -2550,6 +2551,69 @@ class RouterService:
             data={**data, "result": True, "source": "ssh"},
         )
 
+    @staticmethod
+    def _validate_port_forward_nat(ssh: AsusRouterSshClient) -> None:
+        # Fixed, read-only firmware checks; do not expose raw rules or output.
+        command = (
+            "test -r /tmp/nat_rules && "
+            "iptables-restore --test < /tmp/nat_rules >/dev/null 2>&1 && "
+            '[ "$(nvram get nat_state)" = 2 ] && '
+            "iptables -t nat -S POSTROUTING 2>/dev/null | "
+            "grep -Eq -- '-j (MASQUERADE|SNAT)( |$)'"
+        )
+        result = ssh.run_command(command)
+        if result.exit_status != 0:
+            raise RouterOperationError(
+                code="nat_validation_failed",
+                message="Generated or active NAT rules could not be validated.",
+            )
+
+    def _apply_port_forward_change(
+        self, ssh: AsusRouterSshClient, key: str, previous: str, candidate: str
+    ) -> None:
+        try:
+            self._validate_port_forward_nat(ssh)
+        except RouterOperationError as exc:
+            raise RouterOperationError(
+                code="nat_baseline_invalid",
+                message="Existing NAT is not verifiably healthy; no change applied.",
+            ) from exc
+        # Stage only; persist after the firmware has regenerated valid rules.
+        ssh.set_nvram({key: candidate}, commit=False, service="restart_firewall")
+        try:
+            ssh.run_command("sleep 3")
+            if ssh.get_nvram(key) != candidate:
+                raise RouterOperationError(
+                    code="nat_candidate_mismatch",
+                    message="Router configuration changed during validation.",
+                )
+            self._validate_port_forward_nat(ssh)
+        except RouterOperationError as exc:
+            try:
+                if ssh.get_nvram(key) != candidate:
+                    raise RouterOperationError(
+                        code="nat_candidate_mismatch",
+                        message="Concurrent change detected; observe router state.",
+                    )
+                ssh.set_nvram({key: previous}, commit=False, service="restart_firewall")
+                ssh.run_command("sleep 3")
+                if ssh.get_nvram(key) != previous:
+                    raise RouterOperationError(
+                        code="nat_rollback_mismatch",
+                        message="Previous configuration was not observed.",
+                    )
+                self._validate_port_forward_nat(ssh)
+            except RouterOperationError as rollback_error:
+                raise RouterOperationError(
+                    code="nat_rollback_unverified",
+                    message="No persistence attempted; runtime recovery needs inspection.",
+                ) from rollback_error
+            raise RouterOperationError(
+                code="nat_validation_failed",
+                message="Candidate rejected; previous runtime restored without persisting.",
+            ) from exc
+        ssh.set_nvram({}, commit=True)
+
     async def port_forwarding(
         self,
         *,
@@ -2577,11 +2641,10 @@ class RouterService:
             if dry_run:
                 return tool_ok("asuswrt_port_forwarding", dry_run=True, data=data)
             with self._managed_ssh() as ssh:
-                ssh.set_nvram(
-                    {"vts_enable_x": 1 if enabled else 0},
-                    commit=True,
-                    service="restart_firewall",
-                )
+                previous = ssh.get_nvram("vts_enable_x")
+                candidate = "1" if enabled else "0"
+                if candidate != previous:
+                    self._apply_port_forward_change(ssh, "vts_enable_x", previous, candidate)
             return tool_ok(
                 "asuswrt_port_forwarding",
                 changed=True,
@@ -2594,6 +2657,8 @@ class RouterService:
             port_external or port, "port_external"
         )
         safe_port = validate_port_range(port or port_external, "port")
+        if action == "add":
+            serialize_internal_port(safe_port, safe_port_external)
         safe_name = validate_label(name, "name")
         safe_ip_external = validate_ip(ip_external) if ip_external else ""
         data = {
@@ -2636,11 +2701,7 @@ class RouterService:
                     details={"action": action},
                 )
             if changed:
-                ssh.set_nvram(
-                    {"vts_rulelist": new_value},
-                    commit=True,
-                    service="restart_firewall",
-                )
+                self._apply_port_forward_change(ssh, "vts_rulelist", current, new_value)
 
         return tool_ok(
             "asuswrt_port_forwarding",

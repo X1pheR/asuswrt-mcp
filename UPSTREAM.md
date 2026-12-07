@@ -222,3 +222,11 @@ Verify existing upstream issues and PRs, current default-branch equivalence, and
 ## Temporary distribution exit — AS-P05
 
 Release-only identity and publication are temporary dependencies of the tracked source patches above, not a product divergence or an upstream contribution. The existing source verifier remains ordinary product-owned verification, not an exempt patch. Reassess removal after immutable upstream release and separately authorized consumer/rollback acceptance. No deployment or release is authorized by this register.
+
+## Port-forward range serialization safety
+
+[Upstream issue #15](https://github.com/teefloo/asuswrt-mcp/issues/15) tracks the
+shared stock-firmware DNAT generation defect. Same-port ranges must serialize
+with a blank internal port; unsupported different internal ranges must be
+rejected before dispatch, including dry-run. The downstream regression tests
+cover unrelated rule updates and ordinary single-port translations.
